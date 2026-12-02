@@ -1,0 +1,19 @@
+# Credentials & secrets (NEVER commit)
+*.dpapi
+demo_creds.*
+.env
+.env.*
+*secret*
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

@@ -1,0 +1,8 @@
+{
+  "symbols": ["BTC", "HYPE", "UNI"],
+  "default_exchange": "okx",
+  "kline_interval": "4H",
+  "kline_limit": 120,
+  "max_levels_per_side": 5,
+  "coinglass_api_key_env": "COINGLASS_API_KEY"
+}
