@@ -608,12 +608,18 @@ def analyze_symbol(symbol):
         for k, _ in opts.get("put_walls", []):
             dn_cands.append((k, "Deribit期权Put Wall(期权支撑)", None, 3.5))
 
+    # Strict directional filter so cross-exchange spot/perp spread never misplaces a level
+    up_cands = [c for c in up_cands if c[0] > price * 1.003]
+    dn_cands = [c for c in dn_cands if c[0] < price * 0.997]
+
     up_zones = sorted(cluster_resonance_levels(up_cands, price, is_btc=is_btc, max_levels=5), key=lambda x: x["px"], reverse=True)
     dn_zones = sorted(cluster_resonance_levels(dn_cands, price, is_btc=is_btc, max_levels=5), key=lambda x: x["px"], reverse=True)
 
-    # Suitability assessment
+    # Suitability & regime assessment (with extreme-volatility circuit breaker)
     notes = []
     score = 50
+    circuit_breaker = False
+
     if perp_spot_ratio is not None:
         if perp_spot_ratio >= 5.0:
             score += 20
@@ -632,9 +638,44 @@ def analyze_symbol(symbol):
         score -= 20
         notes.append(f"OKX ±2%盘口深度仅 {fmt_usd(depth_2pct)}（流动性偏薄，警惕画门/插针失真）")
 
+    chg_24h = okx.get("chg_24h_pct")
+    vwap_7d = tech.get("vwap_7d")
+    vwap_dev_pct = ((price - vwap_7d) / vwap_7d * 100) if vwap_7d else 0.0
+    iv = opts.get("atm_iv") if (opts and not opts.get("error")) else None
+
+    # 1) Extreme panic / crash circuit breaker (IV >= 85% or |24h| >= 8%)
+    if iv is not None:
+        if iv >= 85.0:
+            score -= 40
+            circuit_breaker = True
+            notes.append(f"🚨 熔断预警: Deribit ATM IV={iv:.1f}% (≥85% 极端恐慌/去杠杆期)，普通双边接针极易被穿透，建议暂停逆势接单！")
+        elif iv >= 70.0:
+            score -= 15
+            notes.append(f"⚠️ 高波动警戒: Deribit ATM IV={iv:.1f}% (70%~85%)，务必减半仓位并放宽止损")
+        elif iv < 42.0:
+            notes.append(f"Deribit ATM IV={iv:.1f}%（波动率偏压缩，注意变盘放量风险）")
+        else:
+            notes.append(f"Deribit ATM IV={iv:.1f}%（波动率正常，区间振幅充足）")
+
+    if chg_24h is not None and abs(chg_24h) >= 8.0:
+        score -= 30
+        circuit_breaker = True
+        notes.append(f"🚨 单边剧烈波动: 24h 涨跌幅 {chg_24h:+.2f}% (≥8%)，旧区间已失效，切勿逆势硬接飞刀！")
+
+    # 2) Trend / VWAP deviation asymmetric filter
     fr = okx.get("funding_rate")
     bias_hint = "中性双边区间博弈（上沿分档空 / 下沿分档多）"
-    if fr is not None:
+    if circuit_breaker and vwap_dev_pct <= -5.0:
+        bias_hint = "🚨 极端下行熔断：禁止下方逆势接多！仅建议纯空仓观望，或极轻仓等反弹至上方清算池/Call Wall做空（待 IV<70% 且企稳再恢复双边）"
+    elif circuit_breaker and vwap_dev_pct >= 5.0:
+        bias_hint = "🚨 极端上行熔断：禁止上方逆势摸顶做空！仅建议纯空仓观望，或等回踩下方支撑池轻仓做多"
+    elif vwap_dev_pct <= -5.0 and (chg_24h is not None and chg_24h <= -3.0):
+        score -= 10
+        bias_hint = f"偏空非对称过滤（现价低于 7D VWAP {vwap_dev_pct:.1f}%）：下方慎接飞刀，优先等反弹至上方空头清算池/阻力区做空"
+    elif vwap_dev_pct >= 5.0 and (chg_24h is not None and chg_24h >= 3.0):
+        score -= 10
+        bias_hint = f"偏多非对称过滤（现价高于 7D VWAP +{vwap_dev_pct:.1f}%）：上方慎逆势摸顶，优先回踩下方支撑池做多"
+    elif fr is not None:
         if fr > 0.0003:
             bias_hint = "多头费率偏高（下方多头清算池更肥，优先逢高在上方清算池/期权墙空，下方慎接飞刀）"
         elif fr < -0.0002:
@@ -645,14 +686,15 @@ def analyze_symbol(symbol):
     elif asym.get("up_6pct_est", 0) > asym.get("dn_6pct_est", 0) * 1.4:
         notes.append("±6%估算清算不对称：上方空头池更厚，警惕向上轧空扫流动性")
 
-    if opts and opts.get("atm_iv") is not None:
-        iv = opts["atm_iv"]
-        if iv < 42:
-            notes.append(f"Deribit ATM IV={iv:.1f}%（波动率偏压缩，注意变盘放量风险）")
-        else:
-            notes.append(f"Deribit ATM IV={iv:.1f}%（波动率正常/偏高，区间振幅充足）")
-
-    suitability = "高适配 ✅" if score >= 70 else ("中等适配 ⚠️" if score >= 45 else "低适配/慎用 ❌")
+    score = max(0, min(100, score))
+    if circuit_breaker:
+        suitability = "极端熔断/暂停双边 🚨"
+    elif score >= 70:
+        suitability = "高适配 ✅"
+    elif score >= 45:
+        suitability = "中等适配 ⚠️"
+    else:
+        suitability = "低适配/慎用 ❌"
 
     return {
         "symbol": sym,
